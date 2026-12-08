@@ -25,11 +25,11 @@ Mount `@deepseek-ai/dsh-llm-retry` to retry failed model requests at durable age
 <a id="use-this-package"></a>
 ## Use this package
 
-Mount this plugin when agent runs should recover from transient model-request failures — rate limits, server errors, timeouts, transport errors — instead of ending the turn. It is the executor: the retry policy itself lives on each provider adapter's configuration, and this package has no configuration of its own.
+Mount this plugin when agent runs should recover from transient model-request failures — rate limits, server errors, timeouts, transport errors — instead of ending the turn. It is the executor: the retry policy itself lives on each provider adapter's configuration, while opt-in quota failover is configured on this plugin.
 
 ### When to choose it
 
-Choose it when a composition runs the agent loop and wants durable request recovery. The plugin is a function plugin with no config; provider adapters such as `dsh-llm-deepseek` and `dsh-llm-pi-ai` own the `retryPolicy` for their routes, and multi-provider adapters place it inside each provider profile. Skip it when calls go through `ctx.llm.stream()` directly without the agent loop: those consumers remain single-attempt because a raw stream cannot separate already-emitted chunks durably.
+Choose it when a composition runs the agent loop and wants durable request recovery. The plugin is a function plugin; provider adapters such as `dsh-llm-deepseek` and `dsh-llm-pi-ai` own the `retryPolicy` for their routes, and multi-provider adapters place it inside each provider profile. Skip it when calls go through `ctx.llm.stream()` directly without the agent loop: those consumers remain single-attempt because a raw stream cannot separate already-emitted chunks durably.
 
 ### Minimal configuration
 
@@ -48,6 +48,23 @@ Choose it when a composition runs the agent loop and wants durable request recov
 ```
 
 Omission of `retryPolicy` uses normal mode: five retries for `EMPTY_RESPONSE`, `INVALID_TOOL_ARGUMENTS`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`, and `TRANSPORT`, with bounded exponential backoff from 500 ms to 10 seconds and 10 percent jitter. Normal mode can change its finite budget, eligible codes, and backoff; always mode asks downstream recovery first, then retries every model-request failure without an attempt limit, stopping only on success, cancellation, or plugin disposal.
+
+### Optional same-turn quota failover
+
+Configure two distinct, already registered routes. The example contains only route identifiers; configure API keys through the provider credential settings, not in the patch.
+
+```yaml
+- id: llm-retry
+  name: '@deepseek-ai/dsh-llm-retry'
+  config:
+    quotaFailover:
+      primary: { provider: main-route, model: main-model }
+      backup: { provider: backup-route, model: backup-model }
+```
+
+The exact configured primary route can switch once per turn on `QUOTA` or `ACCOUNT_QUOTA`, provided that the failed attempt has emitted no content blocks. Existing tool results remain in the same Session and are supplied to the backup; the driver does not replay completed calls. The backup handles the rest of that turn and a backup failure ends it. The next turn uses the prior selection unless another selection was requested. Ordinary errors and already-streamed responses do not activate this setting.
+
+Only enable failover to a provider authorized to receive the same requests: the backup receives relevant conversation history and tool results and can incur a separate API charge. This mechanism does not deduplicate a *new* tool request proposed independently by the backup.
 
 ### What you can observe
 
@@ -83,7 +100,7 @@ The executor is built on one rule: **durable before wait, open-step boundaries.*
 
 The recovery listener is installed before awaiting projection registration. Failures arriving during activation wait for the reader before applying the provider policy. Registration failure propagates to the agent; cancellation or plugin disposal while waiting prevents retry records and further attempts.
 
-A failed step arrives on the waterfall with its provider and resolved policy. Always mode settles downstream recovery first and honors a downstream `retry` decision; normal mode first checks that the failure code is eligible and the budget is not exhausted. The plugin computes the delay — provider `Retry-After` when valid and within bounds, otherwise local bounded exponential backoff with symmetric jitter — appends the `llm/retry` event, waits on a cancellable timer, appends `llm/retry-started`, and returns `{ kind: 'retry' }`. The loop then re-runs the failed step inside the same open turn over the same durable history.
+A failed step arrives on the waterfall with its provider and resolved policy. Always mode settles downstream recovery first and honors a downstream recovery decision; normal mode first checks that the failure code is eligible and the budget is not exhausted. The plugin computes the delay — provider `Retry-After` when valid and within bounds, otherwise local bounded exponential backoff with symmetric jitter — appends the `llm/retry` event, waits on a cancellable timer, appends `llm/retry-started`, and returns `{ kind: 'retry' }`. The loop then re-runs the failed step inside the same open turn over the same durable history.
 
 ### Waterfall composition
 

@@ -10,6 +10,7 @@ import type { Context, Events } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
 import type { Agent, RequestErrorAction } from '@deepseek-ai/dsh-agent'
+import { ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure, ResolvedRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -22,19 +23,49 @@ export { RetryId } from './brand.ts'
 export const name = 'llm-retry'
 export const inject = ['agents', 'sessionProjections']
 
-/** This policy executor has no config; providers own `retryPolicy`. */
-export type Config = Readonly<Record<string, never>>
+interface ConfiguredRoute {
+  /** Registered provider route identifier, not a credential reference. */
+  provider: string
+  /** Model identifier owned by the provider. */
+  model: string
+}
 
-/** Runtime schema for {@link Config}. */
-export const Config = z.object({}) as unknown as z<Config>
+/** Opt-in quota failover for one explicitly configured primary route. */
+export interface Config {
+  /** Allow one pre-content switch on quota exhaustion; null disables it. */
+  quotaFailover?: {
+    /** Match this exact route before attempting failover. */
+    primary: ConfiguredRoute
+    /** Retry with this distinct route for the rest of the open turn. */
+    backup: ConfiguredRoute
+  } | null
+}
+
+const Route = z.object({ provider: z.string().required(), model: z.string().required() })
+
+/** Runtime schema for {@link Config}; contains route identifiers, never credentials. */
+export const Config = z.object({
+  quotaFailover: z.union([z.const(null), z.object({ primary: Route.required(), backup: Route.required() })]).default(null),
+}) as unknown as z<Config>
 
 function validateConfig(config: Config): void {
-  const [key] = Object.keys(config)
-  if (key === undefined) return
-  if (key === 'retryPolicy') {
-    throw new Error('llm-retry: retryPolicy belongs under each provider configuration')
+  for (const key of Object.keys(config)) {
+    if (key === 'quotaFailover') continue
+    if (key === 'retryPolicy') {
+      throw new Error('llm-retry: retryPolicy belongs under each provider configuration')
+    }
+    throw new Error(`llm-retry: unknown key "${key}"`)
   }
-  throw new Error(`llm-retry: unknown key "${key}"`)
+  const routes = config.quotaFailover
+  if (routes == null) return
+  for (const route of [routes.primary, routes.backup]) {
+    if (!route?.provider?.trim() || !route?.model?.trim()) {
+      throw new Error('llm-retry: quotaFailover requires nonempty provider and model identifiers')
+    }
+  }
+  if (routes.primary.provider === routes.backup.provider && routes.primary.model === routes.backup.model) {
+    throw new Error('llm-retry: quotaFailover routes must be distinct')
+  }
 }
 
 /** Non-serializable hooks used to make timing policy deterministic in tests. */
@@ -114,7 +145,7 @@ const llmRetryStateSchema: zod.ZodType<LlmRetryState> = zod.record(zod.string(),
  * Recovery admitted during activation awaits projection registration. A
  * registration failure propagates; cancellation or disposal suppresses retries.
  * @param ctx - plugin context that owns the listener and active waits.
- * @param config - empty executor config; provider registrations own policy.
+ * @param config - optional quota failover routes; providers own ordinary retry policy.
  * @param internals - non-serializable deterministic hooks for tests.
  * @returns when recovery listeners and their projection are ready.
  */
@@ -189,9 +220,15 @@ export async function apply(ctx: Context, config: Config = {}, internals: RetryI
   }
 
   async function recover(
-    { agent, turn, step, provider, failure, retryPolicy: policy, signal }: Parameters<Events['agent/request-error']>[0],
+    { agent, turn, step, provider, model, canFailover, failure, retryPolicy: policy, signal }: Parameters<Events['agent/request-error']>[0],
     next: () => Promise<RequestErrorAction>,
   ): Promise<RequestErrorAction> {
+    const failover = config.quotaFailover
+    if (canFailover && failover?.primary.provider === provider && failover.primary.model === model
+      && (failure.code === QUOTA_EXCEEDED_CODE || failure.code === ACCOUNT_QUOTA_EXCEEDED_CODE)) {
+      if (signal.aborted || lifetime.signal.aborted || ctx.fiber.uid === null) return
+      return { kind: 'failover', selection: failover.backup }
+    }
     if (policy === undefined) return next()
     const llmRetryProjectionHandle = await projectionReady
     if (signal.aborted || ctx.fiber.uid === null || lifetime.signal.aborted) return
@@ -207,7 +244,7 @@ export async function apply(ctx: Context, config: Config = {}, internals: RetryI
           downstream.error,
         )
       }
-      if (downstream.type === 'decision' && downstream.decision?.kind === 'retry') {
+      if (downstream.type === 'decision' && downstream.decision !== undefined) {
         return downstream.decision
       }
     } else if (!policy.retryableCodes.includes(failure.code)) {

@@ -3174,11 +3174,26 @@ export interface ReplayModelConfig {
 ## `@deepseek-ai/dsh-llm-retry`
 
 - `inject`: `agents` · `sessionProjections`
-- `source`: [`packages/llm/llm-retry/src/index.ts:26`](../packages/llm/llm-retry/src/index.ts)
+- `source`: [`packages/llm/llm-retry/src/index.ts:34`](../packages/llm/llm-retry/src/index.ts)
 
 ```ts config-catalog
-/** This policy executor has no config; providers own `retryPolicy`. */
-export type Config = Readonly<Record<string, never>>
+/** Opt-in quota failover for one explicitly configured primary route. */
+export interface Config {
+  /** Allow one pre-content switch on quota exhaustion; null disables it. */
+  quotaFailover?: {
+    /** Match this exact route before attempting failover. */
+    primary: ConfiguredRoute
+    /** Retry with this distinct route for the rest of the open turn. */
+    backup: ConfiguredRoute
+  } | null
+}
+
+interface ConfiguredRoute {
+  /** Registered provider route identifier, not a credential reference. */
+  provider: string
+  /** Model identifier owned by the provider. */
+  model: string
+}
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-llm-retry -->
 

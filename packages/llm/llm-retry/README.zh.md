@@ -29,7 +29,7 @@ kind: "package-reference"
 
 ### 何时选择
 
-当组合运行 agent loop（智能体循环）并需要持久请求恢复时选择它。本插件是无配置的函数插件；`dsh-llm-deepseek` 与 `dsh-llm-pi-ai` 等提供方适配器拥有各自路由的 `retryPolicy`，多提供方适配器把它放进每个 provider profile。当调用不经 agent loop、直接走 `ctx.llm.stream()` 时跳过它：这些消费方仍是单次尝试，因为原始流无法持久地区分已发出的分片。
+当组合运行 agent loop（智能体循环）并需要持久请求恢复时选择它。本插件是函数插件；`dsh-llm-deepseek` 与 `dsh-llm-pi-ai` 等提供方适配器拥有各自路由的 `retryPolicy`，多提供方适配器把它放进每个 provider profile。当调用不经 agent loop、直接走 `ctx.llm.stream()` 时跳过它：这些消费方仍是单次尝试，因为原始流无法持久地区分已发出的分片。
 
 ### 最小配置
 
@@ -48,6 +48,23 @@ kind: "package-reference"
 ```
 
 省略 `retryPolicy` 时使用 normal mode：对 `EMPTY_RESPONSE`、`INVALID_TOOL_ARGUMENTS`、`RATE_LIMIT`、`SERVER`、`TIMEOUT` 与 `TRANSPORT` 最多重试五次，退避从 500 毫秒到 10 秒、带 10% 抖动。normal mode 可以更改其有界预算、合格 code 与退避；always mode 先询问下游恢复，然后无尝试上限地重试每个模型请求失败，只在成功、取消或插件释放时停止。
+
+### 可选：同回合额度故障转移
+
+将两个已经注册、不同的模型路由写入配置。这里仅填写路由标识；API 密钥在模型供应商的凭据设置中配置，不能写入补丁。
+
+```yaml
+- id: llm-retry
+  name: '@deepseek-ai/dsh-llm-retry'
+  config:
+    quotaFailover:
+      primary: { provider: main-route, model: main-model }
+      backup: { provider: backup-route, model: backup-model }
+```
+
+已配置的主路由在返回 `QUOTA` 或 `ACCOUNT_QUOTA` 且本次请求尚未发出内容块时，同一回合最多切换一次。已完成的工具结果留在会话中，备用模型可见，但执行循环不会重跑这些调用。备用模型负责此回合后续步骤，失败即结束；下一回合恢复原选择，除非另有明确选择。普通错误和已有输出的失败不会触发切换。
+
+只把有权接收同样数据的供应商设为备用：备用模型会收到相关历史和工具结果，其调用可能单独计费。本机制不对备用模型另行发出的新工具调用做语义去重。
 
 ### 你可以观察到什么
 

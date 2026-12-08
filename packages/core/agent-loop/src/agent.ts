@@ -59,6 +59,11 @@ type Phase =
   }
   | { kind: 'running'; abort: AbortController; turn: number; step: number; wakeRequested: boolean }
 
+interface TurnRequestRoute {
+  /** One backup overrides the selected route until this turn closes. */
+  failover?: { original: Readonly<ModelSelection>; backup: Readonly<ModelSelection> }
+}
+
 type StepEndReason = Extract<TurnEndReason, { kind: 'completed' | 'max-tokens' }>
 
 type PreparedStep =
@@ -137,7 +142,7 @@ export class ReactLoopAgent implements Agent {
     public readonly id: SessionId,
     public readonly options: AgentOptions,
     public readonly session: Session,
-    projections: LoopProjections,
+    private readonly projections: LoopProjections,
     lastTurn: number,
     private readonly lifetimeSignal: AbortSignal,
   ) {
@@ -283,12 +288,12 @@ export class ReactLoopAgent implements Agent {
     }
   }
 
-  private async preStep(target: InboxTarget, position: { turn: number; step: number }): Promise<PreparedStep> {
+  private async preStep(target: InboxTarget, position: { turn: number; step: number }, route: TurnRequestRoute): Promise<PreparedStep> {
     /* v8 ignore next -- private callers establish the running phase before proposing a step */
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
     const signal = this.phase.abort.signal
     const claimed = this.inbox.claim(target, position.turn)
-    const selection = this.model.current()
+    const selection = route.failover?.backup ?? this.model.current()
     if (selection === undefined) {
       throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
     }
@@ -328,11 +333,12 @@ export class ReactLoopAgent implements Agent {
     phase.turn = turn
     let turnEnds: TurnEndReason | null = null
     let target: InboxTarget = 'next-turn'
+    const route: TurnRequestRoute = {}
     try {
       while (true) {
         signal.throwIfAborted()
         const step = phase.step + 1
-        const decision = await this.preStep(target, { turn, step })
+        const decision = await this.preStep(target, { turn, step }, route)
         if (decision.kind === 'reject') {
           turnEnds = { kind: 'blocked' }
           return false
@@ -354,7 +360,7 @@ export class ReactLoopAgent implements Agent {
         try {
           // max-tokens is sticky: once any step hits the ceiling, later steps
           // that complete normally must not downgrade the turn outcome.
-          const stepEnd = await this.step(decision)
+          const stepEnd = await this.step(decision, route)
           // max-tokens stays sticky: a later completed step must not
           // downgrade the turn outcome.
           if (turnEnds === null || turnEnds.kind !== 'max-tokens') turnEnds = stepEnd
@@ -405,6 +411,18 @@ export class ReactLoopAgent implements Agent {
       if (cause !== undefined) throw error
       this.throwError(error)
     } finally {
+      if (route.failover !== undefined) {
+        try {
+          const { pending, lastUsed } = this.projections.modelSelection()
+          const { original, backup } = route.failover
+          // A later explicit choice wins over the temporary route.
+          if (pending === null && lastUsed?.provider === backup.provider && lastUsed.model === backup.model) {
+            this.model.select(original)
+          }
+        } catch (error: unknown) {
+          this.throwError(error)
+        }
+      }
       try {
         // oxlint-disable-next-line typescript/no-non-null-assertion -- every exit assigns a turn ending
         this.session.append('turn/end', { turn, reason: turnEnds! })
@@ -420,7 +438,7 @@ export class ReactLoopAgent implements Agent {
     return true
   }
 
-  private async step(decision: Extract<PreparedStep, { kind: 'enter' }>): Promise<StepEndReason | null> {
+  private async step(decision: Extract<PreparedStep, { kind: 'enter' }>, route: TurnRequestRoute): Promise<StepEndReason | null> {
     /* v8 ignore next -- private callers establish the running phase before executing a step */
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": step outside running phase`)
     const { turn, step, abort: { signal } } = this.phase
@@ -429,9 +447,10 @@ export class ReactLoopAgent implements Agent {
     const { assembly } = decision
     let firstAttempt = true
     while (true) {
-      const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
+      const selection = route.failover?.backup ?? decision.selection
+      const { config, preparedCall } = await this.prepareRequest(turn, step, selection, signal)
       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
-        ...assembleContextFor(this, signal), modelSelection: decision.selection,
+        ...assembleContextFor(this, signal), modelSelection: selection,
       })
       const sections = renderContextSections(currentContext)
       const context = this.runtimeContext.project(sections)
@@ -468,6 +487,7 @@ export class ReactLoopAgent implements Agent {
         (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
       )
       let started = false
+      let publishedContent = false
       try {
         const stream = preparedCall?.stream(request) ?? this.loopCtx.llm.stream(request)
         signal.throwIfAborted()
@@ -475,6 +495,7 @@ export class ReactLoopAgent implements Agent {
         started = true
         for await (const chunk of stream) {
           signal.throwIfAborted()
+          if (chunk.type !== 'usage' && chunk.type !== 'finish') publishedContent = true
           live.push(chunk)
         }
         signal.throwIfAborted()
@@ -527,11 +548,15 @@ export class ReactLoopAgent implements Agent {
             'assistant/attempt',
             () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
           )
+          if (route.failover !== undefined) throw LlmError.fromFailure(finish.failure)
+          const canFailover = finish.kind === 'error' && !publishedContent
           const action = await this.dispatch.waterfall(
             'agent/request-error', {
               turn,
               step,
               provider: request.provider,
+              model: request.model,
+              canFailover,
               failure: finish.failure,
               retryPolicy: preparedCall?.retryPolicy,
               signal,
@@ -539,10 +564,14 @@ export class ReactLoopAgent implements Agent {
             () => Promise.resolve<RequestErrorAction>(undefined),
           )
           signal.throwIfAborted()
-          if (action?.kind !== 'retry') {
-            throw LlmError.fromFailure(finish.failure)
+          if (action?.kind === 'retry') continue
+          if (action?.kind === 'failover' && canFailover
+            && (action.selection.provider !== request.provider || action.selection.model !== request.model)) {
+            // The next attempt prepares the new adapter over the same admitted Session history.
+            route.failover = { original: selection, backup: Object.freeze({ ...action.selection }) }
+            continue
           }
-          continue
+          throw LlmError.fromFailure(finish.failure)
         }
 
         const message = createAssistantMessage({

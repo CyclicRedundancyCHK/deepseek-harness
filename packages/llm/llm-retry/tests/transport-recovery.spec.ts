@@ -7,6 +7,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
+import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import type { MockLlmBehavior, MockLlmServer } from '@deepseek-ai/dsh-llm-mock-server'
 import { startMockLlmServer } from '@deepseek-ai/dsh-llm-mock-server'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -100,6 +102,54 @@ async function unusedPort(): Promise<number> {
   await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
   return port
 }
+
+describe('same-turn quota failover through two HTTP/SSE routes', () => {
+  it('uses separate credentials and delivers a prior tool result once after an HTTP quota failure', { timeout: 20_000 }, async () => {
+    const main = await start(['tool_call_success', 'quota_exceeded'], { apiKey: 'fixture-primary-key' })
+    const standby = await start(['success'], { apiKey: 'fixture-backup-key', successText: 'backup retained the result' })
+    const ctx = new Context()
+    context = ctx
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(Retry, {
+      quotaFailover: {
+        primary: { provider: 'primary', model: 'main-model' },
+        backup: { provider: 'backup', model: 'backup-model' },
+      },
+    })
+    await ctx.plugin(AgentLoop, { agents: [] })
+    for (const [provider, endpoint, key] of [
+      ['primary', main.baseURL, 'fixture-primary-key'],
+      ['backup', standby.baseURL, 'fixture-backup-key'],
+    ] as const) {
+      ctx.llm.registerAdapter([provider], new DeepSeekAdapter({
+        options: () => resolveAdapterOptions({ baseURL: endpoint }),
+        resolveAuth: async () => ({ headers: { 'x-api-key': key } }),
+        resolveUserId: () => brandString<ReturnType<ConstructorParameters<typeof DeepSeekAdapter>[0]['resolveUserId']>>('00000000-0000-4000-8000-000000000001'),
+        prepareExtensions: async () => ({ fields: {}, accept: async () => {} }),
+      }))
+    }
+    let toolRuns = 0
+    ctx.tools.register(defineContentToolFixture({
+      name: 'mock_tool', description: 'Return a fixed fixture receipt', parameters: {},
+      execute: async () => {
+        toolRuns++
+        return [{ type: 'text', text: 'receipt-42' }]
+      },
+    }))
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('wire-quota-failover'), { provider: 'primary', model: 'main-model' })
+    await sendAndWait(ctx, agent)
+
+    expect(main.requests.map(entry => entry.behavior)).toEqual(['tool_call_success', 'quota_exceeded'])
+    expect(standby.requests).toHaveLength(1)
+    expect(JSON.stringify(standby.requests[0]?.body)).toContain('receipt-42')
+    expect(JSON.stringify(standby.requests[0]?.body)).not.toContain('fixture-primary-key')
+    expect(toolRuns).toBe(1)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'turn/start')).toHaveLength(1)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'turn/end'))
+      .toMatchObject([{ data: { turn: 1, reason: { kind: 'completed' } } }])
+    expect(finalAssistantText(agent)).toBe('backup retained the result')
+  })
+})
 
 describe('bounded retry through the real DeepSeek HTTP/SSE adapter', () => {
   it('recovers from a true refused connection after the endpoint starts during backoff', async () => {

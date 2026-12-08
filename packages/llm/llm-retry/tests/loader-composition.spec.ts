@@ -17,6 +17,8 @@ import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import * as retry from '../src/index.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
@@ -90,6 +92,30 @@ async function loadYaml(lines: readonly string[]): Promise<Context> {
   return context
 }
 
+const retryComposition = [
+  "- name: '@deepseek-ai/dsh-llm'",
+  "- name: '@deepseek-ai/dsh-session-store'",
+  "- name: '@deepseek-ai/dsh-session-data-persisted'",
+  "- name: '@deepseek-ai/dsh-session-projection'",
+  "- name: '@deepseek-ai/dsh-system-prompt'",
+  "- name: '@deepseek-ai/dsh-tools'",
+  "- name: '@deepseek-ai/dsh-tool-registry-native'",
+  "- name: '@deepseek-ai/dsh-agent'",
+  "- name: '@deepseek-ai/dsh-agent-loop'",
+]
+
+const failoverConfig = [
+  "- name: '@deepseek-ai/dsh-llm-retry'",
+  '  config:',
+  '    quotaFailover:',
+  '      primary: { provider: primary, model: first }',
+  '      backup: { provider: backup, model: second }',
+]
+
+function failure(code = 'QUOTA'): StreamChunk[] {
+  return [{ type: 'finish', reason: { kind: 'error', failure: { code, message: 'simulated failure' } } }]
+}
+
 describe('real Loader composition', () => {
   // Real-Loader composition resolves workspace packages through tsx at test
   // time; first resolution after the host/client program split is slow enough
@@ -127,4 +153,80 @@ describe('real Loader composition', () => {
       content: [{ type: 'text', text: 'recovered' }],
     })
   })
+
+  it('switches adapters inside one turn, preserves prior tool results, and resets on the next turn', { timeout: 60_000 }, async () => {
+    const loaded = await loadYaml([...retryComposition, ...failoverConfig])
+    const primary = new MockAdapter([
+      toolCallResponse('done-1', 'remember_result', {}),
+      failure(),
+      textResponse('primary next turn'),
+    ])
+    const backup = new MockAdapter([
+      toolCallResponse('done-2', 'backup_result', {}),
+      textResponse('backup completed this turn'),
+    ])
+    loaded.llm.registerAdapter(['primary'], primary)
+    loaded.llm.registerAdapter(['backup'], backup)
+    let priorCalls = 0
+    let backupCalls = 0
+    for (const name of ['remember_result', 'backup_result'] as const) {
+      loaded.tools.register(defineContentToolFixture({
+        name,
+        description: name,
+        parameters: {},
+        execute: async () => {
+          if (name === 'remember_result') priorCalls++
+          else backupCalls++
+          return [{ type: 'text', text: `${name}-receipt` }]
+        },
+      }))
+    }
+    const agent = await loaded.agentLoop.create(brandString<SessionId>('loader-failover'), { provider: 'primary', model: 'first' })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'finish this with both tools' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    expect(primary.requests).toHaveLength(2)
+    expect(backup.requests).toHaveLength(2)
+    expect(backup.requests.map(request => [request.provider, request.model])).toEqual([['backup', 'second'], ['backup', 'second']])
+    expect(JSON.stringify(backup.requests[0]?.messages)).toContain('remember_result-receipt')
+    expect(priorCalls).toBe(1)
+    expect(backupCalls).toBe(1)
+    const events = agent.session.snapshotEvents()
+    expect(events.filter(event => event.type === 'turn/start')).toHaveLength(1)
+    expect(events.filter(event => event.type === 'assistant/attempt')).toMatchObject([{ data: { turn: 1, step: 2 } }])
+    expect(events.filter(event => event.type === 'tool/result')).toHaveLength(2)
+    expect(events.filter(event => event.type === 'turn/end')).toMatchObject([{ data: { turn: 1, reason: { kind: 'completed' } } }])
+    expect(agent.session.deriveMessages().at(-1)?.content).toEqual([{ type: 'text', text: 'backup completed this turn' }])
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'next turn' }], source: { kind: 'user' } }))
+    await agent.whenIdle()
+    expect(primary.requests).toHaveLength(3)
+    expect(backup.requests).toHaveLength(2)
+  })
+
+  it.each(['partial-text', 'partial-tool', 'rate-limit', 'unauthorized', 'backup-fails', 'not-configured'] as const)(
+    'does not silently switch or repeat after %s',
+    { timeout: 60_000 },
+    async (mode) => {
+      const loaded = await loadYaml([...retryComposition, ...mode === 'not-configured' ? ["- name: '@deepseek-ai/dsh-llm-retry'"] : failoverConfig])
+      let chunks = failure()
+      if (mode === 'rate-limit') chunks = failure('RATE_LIMIT')
+      if (mode === 'unauthorized') chunks = failure('INVALID_CREDENTIAL')
+      if (mode === 'partial-text') chunks = [...textResponse('already displayed').slice(0, 2), ...chunks]
+      if (mode === 'partial-tool') chunks = [...toolCallResponse('not-run', 'never_execute', {}).slice(0, 2), ...chunks]
+      const primary = new MockAdapter(mode === 'rate-limit' ? [chunks, failure('INVALID_CREDENTIAL')] : [chunks])
+      const backup = new MockAdapter([failure('SERVER')])
+      loaded.llm.registerAdapter(['primary'], primary)
+      loaded.llm.registerAdapter(['backup'], backup)
+      const agent = await loaded.agentLoop.create(brandString<SessionId>('loader-failover-negative'), { provider: 'primary', model: 'first' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'run the bounded failure test' }], source: { kind: 'user' } }))
+      await agent.whenIdle()
+
+      expect(primary.requests).toHaveLength(mode === 'rate-limit' ? 2 : 1)
+      expect(backup.requests).toHaveLength(mode === 'backup-fails' ? 1 : 0)
+      const events = agent.session.snapshotEvents()
+      expect(events.filter(event => event.type === 'turn/start')).toHaveLength(1)
+      expect(events.filter(event => event.type === 'tool/call')).toHaveLength(0)
+      expect(events.filter(event => event.type === 'turn/end')).toMatchObject([{ data: { turn: 1, reason: { kind: 'error' } } }])
+    },
+  )
 })
